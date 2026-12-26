@@ -28,7 +28,8 @@ bool covisibility_source_from_name(const std::string& s, CovisibilitySource& out
 
 // Graph cuts the joint camera-point visibility graph; ViewGraph cuts the
 // cameras by covisibility. Voronoi uses convex camera-centroid cells.
-enum class PartitionMethod { Graph = 0, ViewGraph, Voronoi };
+// Levels splits by camera height (lowest floor first) with stair overlap.
+enum class PartitionMethod { Graph = 0, ViewGraph, Voronoi, Levels };
 const char* partition_method_name(PartitionMethod m);
 bool partition_method_from_name(const std::string& s, PartitionMethod& out);
 
@@ -57,6 +58,13 @@ struct PartitionOptions {
     // The region of interest split, as --roi-region spells it; a split records the one it read,
     // "off" for none, so the parts' runs train in it. "" in a file from before regions.
     std::string roi_region;
+    // Levels: minimum height between floors; stair-band half-width around each
+    // mid-stair cut; keep KDE peaks at least this fraction of the strongest.
+    float level_min_gap = 2.0f;
+    float stair_overlap = 0.75f;
+    float level_peak_prominence = 0.25f;
+    // Up axis: auto|z|cameras|X,Y,Z (dataset frame). auto uses +Z when gauged.
+    std::string level_up = "auto";
 };
 
 // Projection rows are shared by nearby file-order points to bound observer storage.
@@ -127,6 +135,14 @@ struct ScenePartition {
     // Per part: of what its cameras see, the share that is its own, averaged
     // over the cameras (0..1; 0 without tracks). Not saved.
     std::vector<float> view_share;
+    // Levels diagnostics: filled only for that method, not written to disk.
+    struct LevelReport {
+        float up[3] = {0.f, 0.f, 1.f};
+        std::string up_source;
+        std::vector<float> peaks;
+        std::vector<float> cuts;
+        std::vector<uint8_t> stair;
+    } levels;
 };
 
 // The partition of `ds` by `cov`. Throws when the dataset has no cameras, and
@@ -168,9 +184,9 @@ struct PartitionApplied {
     int64_t missing = 0;
 };
 
-// The frames `keep` marks ([src.num_cameras]) into `dst`, which may be `src`:
-// their per-frame fields in order, the train/val indices renumbered. Nothing
-// else of `dst` changes, its points included.
+// The frames `keep` marks into `dst` (may be `src`): per-frame fields in order,
+// train/val remapped, and the up-axis gauge fields. Points and other dataset
+// fields are left as they are.
 void keep_frames(const ParsedDataset& src, const std::vector<uint8_t>& keep, ParsedDataset& dst);
 
 // Keeps only part `part`'s frames and seed points in `ds`, matched by image

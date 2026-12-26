@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -308,7 +309,9 @@ bool PartitionPanel::options_changed() const {
            a.max_projected_points != b.max_projected_points ||
            a.projection_depth_slack != b.projection_depth_slack ||
            a.proximity_neighbours != b.proximity_neighbours ||
-           a.source != b.source || a.roi_region != b.roi_region;
+           a.source != b.source || a.roi_region != b.roi_region ||
+           a.level_min_gap != b.level_min_gap || a.stair_overlap != b.stair_overlap ||
+           a.level_peak_prominence != b.level_peak_prominence || a.level_up != b.level_up;
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +546,8 @@ void PartitionPanel::draw_controls() {
     {
         int m = (int)_opt.method;
         ImGui::SetNextItemWidth(px(kComboW));
-        if (ui::Combo(pmsg::lbl_method, &m, {&pmsg::meth_graph, &pmsg::meth_viewgraph, &pmsg::meth_voronoi}))
+        if (ui::Combo(pmsg::lbl_method, &m,
+                      {&pmsg::meth_graph, &pmsg::meth_viewgraph, &pmsg::meth_voronoi, &pmsg::meth_levels}))
             _opt.method = (spirula::PartitionMethod)m;
         ui::help_on_hover(pmsg::opt_method);
     }
@@ -561,20 +565,75 @@ void PartitionPanel::draw_controls() {
         if (!tracked) ui::TextColoredWrapped(kWarn, pmsg::warn_no_tracks);
     }
 
+    const bool levels = _opt.method == spirula::PartitionMethod::Levels;
     ui::Text(pmsg::lbl_split_by);
-    if (ui::RadioButton(pmsg::mode_parts, _mode == 0)) _mode = 0;
-    ImGui::SameLine();
-    if (ui::RadioButton(pmsg::mode_max, _mode == 1)) _mode = 1;
-    ui::help_on_hover(pmsg::mode_help);
-    ImGui::SetNextItemWidth(px(kCompactFieldW));
-    if (_mode == 0) {
-        int parts = std::max(2, _opt.parts);
-        if (ui::InputIntRaw("##parts", &parts)) _opt.parts = std::max(2, parts);
-        if (_opt.parts < 2) _opt.parts = 2;
+    if (levels) {
+        const bool auto_floors = _opt.parts == 0;
+        if (ui::RadioButton(pmsg::mode_auto_floors, auto_floors)) _opt.parts = 0;
+        ImGui::SameLine();
+        if (ui::RadioButton(pmsg::mode_floors, !auto_floors)) {
+            if (_opt.parts < 1) _opt.parts = 2;
+        }
+        ui::help_on_hover(pmsg::mode_help_levels);
+        if (_opt.parts > 0) {
+            int floors = std::max(1, _opt.parts);
+            ImGui::SetNextItemWidth(px(kCompactFieldW));
+            if (ui::InputIntRaw("##floors", &floors)) _opt.parts = std::max(1, floors);
+        }
+        ImGui::SetNextItemWidth(px(kCompactFieldW));
+        ui::InputFloat(pmsg::lbl_level_gap, &_opt.level_min_gap, 0.0f, 0.0f, "%.2f");
+        ui::help_on_hover(pmsg::opt_level_min_gap);
+        if (!(_opt.level_min_gap > 0.f)) _opt.level_min_gap = 2.0f;
+        ImGui::SetNextItemWidth(px(kCompactFieldW));
+        ui::InputFloat(pmsg::lbl_stair_overlap, &_opt.stair_overlap, 0.0f, 0.0f, "%.2f");
+        ui::help_on_hover(pmsg::opt_stair_overlap);
+        if (_opt.stair_overlap < 0.f) _opt.stair_overlap = 0.f;
+        int up_idx = 0;
+        if (_opt.level_up == "z") up_idx = 1;
+        else if (_opt.level_up == "cameras") up_idx = 2;
+        else if (_opt.level_up != "auto") up_idx = 3;
+        ImGui::SetNextItemWidth(px(kComboW));
+        if (ui::Combo(pmsg::lbl_up, &up_idx,
+                      {&pmsg::up_auto, &pmsg::up_z, &pmsg::up_cameras, &pmsg::up_custom})) {
+            if (up_idx == 0) _opt.level_up = "auto";
+            else if (up_idx == 1) _opt.level_up = "z";
+            else if (up_idx == 2) _opt.level_up = "cameras";
+            else if (_opt.level_up == "auto" || _opt.level_up == "z" || _opt.level_up == "cameras")
+                _opt.level_up = "0,0,1";
+        }
+        ui::help_on_hover(pmsg::opt_up);
+        if (up_idx == 3) {
+            float u[3] = {0.f, 0.f, 1.f};
+            const char* p = _opt.level_up.c_str();
+            for (int i = 0; i < 3; i++) {
+                char* end = nullptr;
+                u[i] = std::strtof(p, &end);
+                if (end == p) break;
+                p = end;
+                if (*p == ',') p++;
+            }
+            ImGui::SetNextItemWidth(px(kCompactFieldW));
+            if (ui::DragFloat3Raw("##upvec", u, 0.01f, "%.3f")) {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "%.4g,%.4g,%.4g", (double)u[0], (double)u[1], (double)u[2]);
+                _opt.level_up = buf;
+            }
+        }
     } else {
-        _opt.parts = 0;
-        int mx = _opt.max_images;
-        if (ui::InputIntRaw("##maximages", &mx)) _opt.max_images = std::max(10, mx);
+        if (ui::RadioButton(pmsg::mode_parts, _mode == 0)) _mode = 0;
+        ImGui::SameLine();
+        if (ui::RadioButton(pmsg::mode_max, _mode == 1)) _mode = 1;
+        ui::help_on_hover(pmsg::mode_help);
+        ImGui::SetNextItemWidth(px(kCompactFieldW));
+        if (_mode == 0) {
+            int parts = std::max(2, _opt.parts);
+            if (ui::InputIntRaw("##parts", &parts)) _opt.parts = std::max(2, parts);
+            if (_opt.parts < 2) _opt.parts = 2;
+        } else {
+            _opt.parts = 0;
+            int mx = _opt.max_images;
+            if (ui::InputIntRaw("##maximages", &mx)) _opt.max_images = std::max(10, mx);
+        }
     }
 
     // ImGui::SetNextItemWidth(px(160.0f));
