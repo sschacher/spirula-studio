@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <string>
@@ -335,6 +336,269 @@ void write_text(const fs::path& p, const std::string& s) {
     f << s;
 }
 
+void rotate_c2w(ParsedDataset& ds, const float R[9]) {
+    for (int64_t i = 0; i < ds.num_cameras; i++) {
+        float* M = &ds.c2w[(size_t)i * 12];
+        float A[9], t[3], nA[9], nt[3];
+        for (int r = 0; r < 3; r++) {
+            t[r] = M[r * 4 + 3];
+            for (int c = 0; c < 3; c++) A[r * 3 + c] = M[r * 4 + c];
+        }
+        for (int r = 0; r < 3; r++) {
+            nt[r] = R[r * 3] * t[0] + R[r * 3 + 1] * t[1] + R[r * 3 + 2] * t[2];
+            for (int c = 0; c < 3; c++)
+                nA[r * 3 + c] = R[r * 3] * A[c] + R[r * 3 + 1] * A[3 + c] + R[r * 3 + 2] * A[6 + c];
+        }
+        for (int r = 0; r < 3; r++) {
+            M[r * 4 + 3] = nt[r];
+            for (int c = 0; c < 3; c++) M[r * 4 + c] = nA[r * 3 + c];
+        }
+    }
+    for (int64_t i = 0; i < ds.points.num(); i++) {
+        double* q = &ds.points.xyz[(size_t)i * 3];
+        const double x = q[0], y = q[1], z = q[2];
+        q[0] = R[0] * x + R[1] * y + R[2] * z;
+        q[1] = R[3] * x + R[4] * y + R[5] * z;
+        q[2] = R[6] * x + R[7] * y + R[8] * z;
+    }
+}
+
+struct House {
+    ParsedDataset ds;
+    spirula::SparseStats tracks;
+    std::vector<int> floor0, floor1, stair, exterior;
+};
+
+House make_house() {
+    House h;
+    auto add_cam = [&](double x, double y, double z, std::vector<int>* group) {
+        const int i = (int)h.ds.num_cameras;
+        h.ds.camera_models.push_back(0);
+        h.ds.camera_distortions.push_back(0);
+        h.ds.image_filenames.push_back("/nowhere/house_" + std::to_string(1000 + i) + ".jpg");
+        h.ds.widths.push_back(500);
+        h.ds.heights.push_back(500);
+        const float m[12] = {1, 0, 0, (float)x, 0, 1, 0, (float)y, 0, 0, 1, (float)z};
+        h.ds.c2w.insert(h.ds.c2w.end(), m, m + 12);
+        const float k[4] = {500, 500, 250, 250};
+        h.ds.intrins.insert(h.ds.intrins.end(), k, k + 4);
+        for (int j = 0; j < 8; j++) h.ds.dist_coeffs.push_back(0.0f);
+        h.ds.train_indices.push_back(i);
+        h.tracks.image_names.push_back("house_" + std::to_string(1000 + i) + ".jpg");
+        if (group) group->push_back(i);
+        h.ds.num_cameras++;
+    };
+    for (int ix = 0; ix < 4; ix++)
+        for (int iy = 0; iy < 3; iy++)
+            add_cam(2.0 * ix, 2.0 * iy, 1.5, &h.floor0);
+    for (int ix = 0; ix < 4; ix++)
+        for (int iy = 0; iy < 3; iy++)
+            add_cam(2.0 * ix, 2.0 * iy, 4.4, &h.floor1);
+    const double zs[] = {1.9, 2.3, 2.7, 3.1, 3.5, 3.9};
+    for (double z : zs) add_cam(3.0, 1.0, z, &h.stair);
+    for (int i = 0; i < 8; i++) {
+        const double a = 2.0 * M_PI * i / 8;
+        add_cam(12.0 * std::cos(a), 12.0 * std::sin(a), 1.5, &h.exterior);
+    }
+    auto kind = [&](int cam) {
+        if (std::find(h.floor0.begin(), h.floor0.end(), cam) != h.floor0.end()) return 0;
+        if (std::find(h.floor1.begin(), h.floor1.end(), cam) != h.floor1.end()) return 1;
+        if (std::find(h.stair.begin(), h.stair.end(), cam) != h.stair.end()) return 2;
+        return 3;
+    };
+    auto add_pt = [&](double x, double y, double z, int see) {
+        h.ds.points.xyz.insert(h.ds.points.xyz.end(), {x, y, z});
+        h.ds.points.rgb.insert(h.ds.points.rgb.end(), {128, 128, 128});
+        for (int c = 0; c < h.ds.num_cameras; c++) {
+            const int k = kind(c);
+            const bool ok = (see == 2) ? (k == 2) : (k == see || k == 2 || (see == 0 && k == 3));
+            if (ok) h.tracks.track_image.push_back(c);
+        }
+        h.tracks.track_beg.push_back((int64_t)h.tracks.track_image.size());
+        h.tracks.error.push_back(0.5f);
+    };
+    h.tracks.track_beg.push_back(0);
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    for (int i = 0; i < 60; i++) add_pt(6.0 * u(rng), 4.0 * u(rng), 0.05 * u(rng), 0);
+    for (int i = 0; i < 60; i++) add_pt(6.0 * u(rng), 4.0 * u(rng), 2.9 + 0.05 * u(rng), 1);
+    for (int i = 0; i < 15; i++) add_pt(3.0, 1.0, 0.4 + 2.6 * u(rng), 2);
+    h.ds.gauge_oriented = true;
+    h.ds.gauge_metric = true;
+    return h;
+}
+
+bool in_ring(const std::vector<int32_t>& ring, int32_t cam) {
+    return std::find(ring.begin(), ring.end(), cam) != ring.end();
+}
+
+void check_levels() {
+    using namespace spirula;
+    const House house = make_house();
+    const ParsedDataset& ds = house.ds;
+    PartitionOptions opt;
+    opt.method = PartitionMethod::Levels;
+    opt.ring_min_points = 1;
+    opt.max_images = 2000;
+    Covisibility cov = build_covisibility(ds, &house.tracks, opt);
+    ScenePartition p = partition_scene(ds, cov, opt);
+    check(p.num_parts == 2, "levels auto: two floors");
+    bool low_is_0 = true;
+    for (int c : house.floor0) low_is_0 &= p.frame_label[(size_t)c] == 0;
+    for (int c : house.floor1) low_is_0 &= p.frame_label[(size_t)c] == 1;
+    check(low_is_0, "levels: part 0 is the lower floor");
+    bool exterior0 = true;
+    for (int c : house.exterior) exterior0 &= p.frame_label[(size_t)c] == 0;
+    check(exterior0, "levels: exterior cameras join floor 0");
+    bool stairs_ok = p.levels.stair.size() == (size_t)ds.num_cameras;
+    int n_stair = 0;
+    for (int64_t i = 0; i < ds.num_cameras; i++) {
+        if (!p.levels.stair[(size_t)i]) continue;
+        n_stair++;
+        const int core = p.frame_label[(size_t)i];
+        const int other = 1 - core;
+        stairs_ok &= (core == 0 || core == 1) && in_ring(p.ring[(size_t)other], (int32_t)i) &&
+                     !in_ring(p.ring[(size_t)core], (int32_t)i);
+    }
+    check(stairs_ok && n_stair >= 3, "levels: stair-band cameras are core of one floor and in the other ring");
+
+    opt.stair_overlap = 1.5f;
+    const ScenePartition wide = partition_scene(ds, cov, opt);
+    bool grew = wide.num_parts == 2;
+    for (int64_t i = 0; i < ds.num_cameras; i++)
+        grew &= !p.levels.stair[(size_t)i] || wide.levels.stair[(size_t)i];
+    for (int k = 0; k < 2; k++)
+        for (int32_t f : p.ring[(size_t)k]) grew &= in_ring(wide.ring[(size_t)k], f);
+    check(grew, "levels: larger --stair-overlap never shrinks forced rings");
+    opt.stair_overlap = 0.75f;
+
+    {
+        ParsedDataset tilted = ds;
+        const float R[9] = {1, 0, 0, 0, 0, -1, 0, 1, 0};
+        rotate_c2w(tilted, R);
+        tilted.gauge_oriented = false;
+        tilted.gauge_metric = true;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++) tilted.normalized_rotation[(size_t)r * 3 + c] = R[(size_t)c * 3 + r];
+        const ScenePartition rec = partition_scene(tilted, cov, opt);
+        check(rec.num_parts == 2 && rec.frame_label == p.frame_label,
+              "levels: stored up recovers labels on a tilted copy");
+        ParsedDataset gauged = tilted;
+        gauged.gauge_oriented = true;
+        const ScenePartition gz = partition_scene(gauged, cov, opt);
+        check(gz.frame_label != p.frame_label, "levels: gauge +Z wins over stored up on a tilted copy");
+        opt.level_up = "0,-1,0";
+        const ScenePartition expl = partition_scene(gauged, cov, opt);
+        check(expl.frame_label == p.frame_label, "levels: explicit --up restores the tilted copy");
+        opt.level_up = "auto";
+
+        BoxRegion box;
+        box.center[0] = 3;
+        box.center[1] = 2;
+        box.center[2] = 2;
+        box.half[0] = box.half[1] = box.half[2] = 20;
+        const RegionCrop crop = crop_to_region(tilted, &house.tracks, box, opt);
+        check(crop.ds.gauge_oriented == tilted.gauge_oriented && crop.ds.gauge_metric == tilted.gauge_metric &&
+                  crop.ds.normalized_rotation == tilted.normalized_rotation,
+              "levels: ROI crop keeps up-axis gauge fields");
+        const ScenePartition sub = partition_scene(crop.ds, crop.cov, opt);
+        const ScenePartition back = uncrop_partition(sub, tilted, crop);
+        check(back.num_parts == 2, "levels: cropped tilted scene still finds two floors");
+    }
+
+    {
+        ParsedDataset flat = ds;
+        for (int64_t i = 0; i < flat.num_cameras; i++) flat.c2w[(size_t)i * 12 + 11] = 1.5f;
+        const Covisibility fcov = build_covisibility(flat, &house.tracks, opt);
+        const ScenePartition one = partition_scene(flat, fcov, opt);
+        check(one.num_parts == 1, "levels: a single storey is one part");
+        opt.parts = 2;
+        bool threw = false;
+        try {
+            partition_scene(flat, fcov, opt);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "levels: --parts 2 on one floor is refused");
+        opt.parts = 0;
+    }
+
+    {
+        House land = house;
+        for (int i = 0; i < 6; i++) {
+            const int n = (int)land.ds.num_cameras;
+            land.ds.camera_models.push_back(0);
+            land.ds.camera_distortions.push_back(0);
+            land.ds.image_filenames.push_back("/nowhere/land_" + std::to_string(1000 + i) + ".jpg");
+            land.ds.widths.push_back(500);
+            land.ds.heights.push_back(500);
+            const float m[12] = {1, 0, 0, (float)i, 0, 1, 0, 3, 0, 0, 1, 2.8f};
+            land.ds.c2w.insert(land.ds.c2w.end(), m, m + 12);
+            const float k[4] = {500, 500, 250, 250};
+            land.ds.intrins.insert(land.ds.intrins.end(), k, k + 4);
+            for (int j = 0; j < 8; j++) land.ds.dist_coeffs.push_back(0.0f);
+            land.ds.train_indices.push_back(n);
+            land.tracks.image_names.push_back("land_" + std::to_string(1000 + i) + ".jpg");
+            land.ds.num_cameras++;
+        }
+        const Covisibility lcov = build_covisibility(land.ds, &land.tracks, opt);
+        const ScenePartition lp = partition_scene(land.ds, lcov, opt);
+        check(lp.num_parts == 2, "levels: a landing closer than --level-min-gap stays two floors");
+    }
+
+    {
+        const fs::path tmp = fs::temp_directory_path() / "spirula_levels_partition.json";
+        write_partition(p, tmp.string(), "synthetic");
+        const ScenePartition back = read_partition(tmp.string());
+        check(back.options.method == PartitionMethod::Levels && back.options.level_min_gap == 2.0f &&
+                  back.options.stair_overlap == 0.75f && back.options.level_up == "auto" &&
+                  back.frame_label == p.frame_label && back.ring == p.ring,
+              "levels: options and labels round-trip");
+        for (int k = 0; k < back.num_parts; k++) {
+            ParsedDataset part = ds;
+            PartitionApplied a;
+            check(apply_partition(part, back, k, a) && a.missing == 0 &&
+                      a.frames_after == (int64_t)back.frames_of(k).size(),
+                  "levels: apply_partition part " + std::to_string(k) + " keeps core+ring");
+        }
+        fs::remove(tmp);
+        fs::remove(fs::path(tmp).replace_extension(".bin"));
+    }
+
+    {
+        PartitionOptions vg;
+        vg.method = PartitionMethod::ViewGraph;
+        vg.parts = 2;
+        vg.ring_min_points = 1;
+        const Covisibility vcov = build_covisibility(ds, &house.tracks, vg);
+        const ScenePartition vp = partition_scene(ds, vcov, vg);
+        const fs::path tmp = fs::temp_directory_path() / "spirula_viewgraph_levels_guard.json";
+        write_partition(vp, tmp.string(), "synthetic");
+        std::ifstream in(tmp);
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        check(text.find("\"method\": \"viewgraph\"") != std::string::npos &&
+                  text.find("level_min_gap") == std::string::npos &&
+                  text.find("stair_overlap") == std::string::npos &&
+                  text.find("level_up") == std::string::npos,
+              "viewgraph JSON omits levels options");
+        fs::remove(tmp);
+        fs::remove(fs::path(tmp).replace_extension(".bin"));
+    }
+
+    {
+        opt.source = CovisibilitySource::Proximity;
+        const Covisibility px = build_covisibility(ds, nullptr, opt);
+        const ScenePartition pp = partition_scene(ds, px, opt);
+        bool forced = pp.num_parts == 2;
+        for (int64_t i = 0; i < ds.num_cameras; i++) {
+            if (!pp.levels.stair[(size_t)i]) continue;
+            const int other = 1 - pp.frame_label[(size_t)i];
+            forced &= in_ring(pp.ring[(size_t)other], (int32_t)i);
+        }
+        check(forced, "levels: forced stair rings apply without tracks");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -403,6 +667,7 @@ int main(int argc, char** argv) {
     const ParsedDataset& ds = corr.ds;
     check_region_crop(corr);
     check_region_orbit();
+    check_levels();
 
     // ---- tracks -> two parts ----
     PartitionOptions opt;

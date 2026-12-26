@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -51,7 +52,11 @@ void usage() {
     std::fprintf(stderr, "\n%s\n", P::head_split.get());
     help_row("--parts <n>", P::opt_parts);
     help_row("--max-images <n>", P::opt_max_images);
-    help_row("--method graph|viewgraph|voronoi", P::opt_method);
+    help_row("--method graph|viewgraph|voronoi|levels", P::opt_method);
+    help_row("--level-min-gap <units>", P::opt_level_min_gap);
+    help_row("--stair-overlap <units>", P::opt_stair_overlap);
+    help_row("--level-peak-prominence <fraction>", P::opt_level_peak);
+    help_row("--up auto|z|cameras|X,Y,Z", P::opt_up);
     help_row("--ring <fraction>", P::opt_ring);
     help_row("--ring-min-points <n>", P::opt_ring_min);
     help_row("--max-seeds <n>", P::opt_max_seeds);
@@ -72,9 +77,30 @@ int bad_value(const char* value, const char* flag) {
     return 2;
 }
 
+bool parse_up_flag(const char* v) {
+    const std::string s = v;
+    if (s == "auto" || s == "z" || s == "cameras") return true;
+    const char* p = v;
+    for (int i = 0; i < 3; i++) {
+        while (*p == ' ' || *p == '\t') p++;
+        char* end = nullptr;
+        const float x = std::strtof(p, &end);
+        if (end == p || !std::isfinite(x)) return false;
+        p = end;
+        if (i < 2) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != ',') return false;
+            p++;
+        }
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == 0;
+}
+
 int run_split(int argc, char** argv) {
     spirula::PartitionOptions opt;
     std::string dataset, output, roi_setting;
+    bool saw_level_flag = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -105,6 +131,37 @@ int run_split(int argc, char** argv) {
             const char* v = next();
             if (!spirula::partition_method_from_name(v, opt.method)) return bad_value(v, "--method");
         }
+        else if (a == "--level-min-gap") {
+            const char* value = next();
+            char* end = nullptr;
+            opt.level_min_gap = std::strtof(value, &end);
+            saw_level_flag = true;
+            if (end == value || *end || !std::isfinite(opt.level_min_gap) || !(opt.level_min_gap > 0))
+                return bad_value(value, "--level-min-gap");
+        }
+        else if (a == "--stair-overlap") {
+            const char* value = next();
+            char* end = nullptr;
+            opt.stair_overlap = std::strtof(value, &end);
+            saw_level_flag = true;
+            if (end == value || *end || !std::isfinite(opt.stair_overlap) || opt.stair_overlap < 0)
+                return bad_value(value, "--stair-overlap");
+        }
+        else if (a == "--level-peak-prominence") {
+            const char* value = next();
+            char* end = nullptr;
+            opt.level_peak_prominence = std::strtof(value, &end);
+            saw_level_flag = true;
+            if (end == value || *end || !std::isfinite(opt.level_peak_prominence) ||
+                !(opt.level_peak_prominence > 0 && opt.level_peak_prominence <= 1))
+                return bad_value(value, "--level-peak-prominence");
+        }
+        else if (a == "--up") {
+            const char* v = next();
+            saw_level_flag = true;
+            if (!parse_up_flag(v)) return bad_value(v, "--up");
+            opt.level_up = v;
+        }
         else if (a == "--source") {
             const char* v = next();
             if (!spirula::covisibility_source_from_name(v, opt.source)) return bad_value(v, "--source");
@@ -124,8 +181,11 @@ int run_split(int argc, char** argv) {
     if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
         return bad_value("", opt.parts < 0 ? "--parts" : opt.max_images < 1 ? "--max-images"
                                           : opt.max_seeds < 1000 ? "--max-seeds" : "--ring");
+    if (saw_level_flag && opt.method != spirula::PartitionMethod::Levels)
+        std::printf("note: --level-min-gap / --stair-overlap / --up apply only to --method levels\n");
 
     std::printf("%s\n", format(P::log_reading, {dataset}).c_str());
+    try {
     DatasetParserConfig dcfg;
     dcfg.require_image_files = false;
     const ParsedDataset ds = parse_dataset(dataset, dcfg, "");
@@ -157,8 +217,8 @@ int run_split(int argc, char** argv) {
         std::printf("%s\n", format(P::log_covisibility_without_graph,
                                    {spirula::covisibility_source_name(cov.source)}).c_str());
     const spirula::ScenePartition part =
-        roi ? spirula::uncrop_partition(spirula::partition_scene(crop.ds, cov, opt), ds, crop)
-            : spirula::partition_scene(ds, cov, opt);
+        roi ? spirula::uncrop_partition(spirula::partition_scene(crop.ds, cov, opt, log), ds, crop)
+            : spirula::partition_scene(ds, cov, opt, log);
     char cut[32];
     std::snprintf(cut, sizeof cut, "%.1f", 100.0 * part.cut_fraction);
     std::printf("%s\n", format(P::log_summary, {part.num_parts, cut,
@@ -183,6 +243,10 @@ int run_split(int argc, char** argv) {
     if (sp != std::string::npos) prog = prog.substr(0, sp);
     std::printf("%s\n", format(P::log_next, {prog, dataset, output}).c_str());
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
 }
 
 int run_merge(int argc, char** argv) {

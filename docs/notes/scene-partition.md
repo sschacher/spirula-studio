@@ -14,7 +14,13 @@ hooks are `--partition` / `--partition-part` and `--roi-region`
 
 The default is `--method viewgraph`. `--method graph` cuts the joint
 camera/point visibility graph; `--method voronoi` makes convex cells around
-camera clusters. The same choice is available in the Partition panel.
+camera clusters; `--method levels` splits by camera height into floors, lowest
+first, and puts stair cameras in both adjacent rings. The same choice is
+available in the Partition panel. `--parts` for levels is a floor count (0
+detects); `--level-min-gap` (2 m) and `--stair-overlap` (0.75 m) set the
+storey gap and the mid-stair band. `--up auto|z|cameras|X,Y,Z` picks the
+height axis: measured +Z from `gauge.txt` when oriented, else the stored
+up rotation.
 
 Voronoi uses deterministic farthest-point initialization followed by Lloyd
 iterations over camera positions. Fitting excludes at most 2% of isolated
@@ -464,7 +470,8 @@ only.
 - Ground-plane tiles (VastGaussian, CityGS), or recursive plane cuts of the
   point cloud across its principal axes (the default before the visibility
   cut): a plane through a hall or a floor splits rooms, and on Dataset C every
-  part mixed storeys.
+  part mixed storeys. `--method levels` instead cuts between floors by camera
+  height and overlaps on the stairs, so each part is one storey.
 - k-means on points, instead of the optional camera-centroid Voronoi cells:
   dense nearby geometry would dominate the clustering.
 - Soft ownership: keep splats a band past the seam from both sides with
