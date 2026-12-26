@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -51,7 +52,11 @@ void usage() {
     std::fprintf(stderr, "\n%s\n", P::head_split.get());
     help_row("--parts <n>", P::opt_parts);
     help_row("--max-images <n>", P::opt_max_images);
-    help_row("--method graph|viewgraph|voronoi", P::opt_method);
+    help_row("--method graph|viewgraph|voronoi|levels", P::opt_method);
+    help_row("--level-min-gap <units>", P::opt_level_min_gap);
+    help_row("--stair-overlap <units>", P::opt_stair_overlap);
+    help_row("--level-peak-prominence <fraction>", P::opt_level_prominence);
+    help_row("--up auto|z|cameras|X,Y,Z", P::opt_up);
     help_row("--ring <fraction>", P::opt_ring);
     help_row("--ring-min-points <n>", P::opt_ring_min);
     help_row("--max-seeds <n>", P::opt_max_seeds);
@@ -75,6 +80,7 @@ int bad_value(const char* value, const char* flag) {
 int run_split(int argc, char** argv) {
     spirula::PartitionOptions opt;
     std::string dataset, output, roi_setting;
+    bool saw_level_flag = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -105,6 +111,37 @@ int run_split(int argc, char** argv) {
             const char* v = next();
             if (!spirula::partition_method_from_name(v, opt.method)) return bad_value(v, "--method");
         }
+        else if (a == "--level-min-gap") {
+            const char* value = next();
+            char* end = nullptr;
+            opt.level_min_gap = std::strtof(value, &end);
+            if (end == value || *end || !std::isfinite(opt.level_min_gap) || !(opt.level_min_gap > 0))
+                return bad_value(value, "--level-min-gap");
+            saw_level_flag = true;
+        }
+        else if (a == "--stair-overlap") {
+            const char* value = next();
+            char* end = nullptr;
+            opt.stair_overlap = std::strtof(value, &end);
+            if (end == value || *end || !std::isfinite(opt.stair_overlap) || opt.stair_overlap < 0)
+                return bad_value(value, "--stair-overlap");
+            saw_level_flag = true;
+        }
+        else if (a == "--level-peak-prominence") {
+            const char* value = next();
+            char* end = nullptr;
+            opt.level_peak_prominence = std::strtof(value, &end);
+            if (end == value || *end || !std::isfinite(opt.level_peak_prominence) ||
+                !(opt.level_peak_prominence > 0) || opt.level_peak_prominence > 1)
+                return bad_value(value, "--level-peak-prominence");
+            saw_level_flag = true;
+        }
+        else if (a == "--up") {
+            const char* v = next();
+            opt.level_up = v;
+            if (!spirula::partition_up_spec_ok(opt.level_up)) return bad_value(v, "--up");
+            saw_level_flag = true;
+        }
         else if (a == "--source") {
             const char* v = next();
             if (!spirula::covisibility_source_from_name(v, opt.source)) return bad_value(v, "--source");
@@ -124,6 +161,8 @@ int run_split(int argc, char** argv) {
     if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
         return bad_value("", opt.parts < 0 ? "--parts" : opt.max_images < 1 ? "--max-images"
                                           : opt.max_seeds < 1000 ? "--max-seeds" : "--ring");
+    if (saw_level_flag && opt.method != spirula::PartitionMethod::Levels)
+        std::printf("%s\n", P::note_level_ignored.get());
 
     std::printf("%s\n", format(P::log_reading, {dataset}).c_str());
     DatasetParserConfig dcfg;
@@ -140,25 +179,30 @@ int run_split(int argc, char** argv) {
 
     auto log = [](const std::string& s) { std::printf("%s\n", s.c_str()); };
     spirula::RegionCrop crop;
-    if (roi) {
-        crop = spirula::crop_to_region(ds, &tracks, *roi, opt, log);
-        std::printf("%s\n", format(P::log_roi, {roi_choice.path, (long long)crop.frames.size(),
-                                                (long long)ds.num_cameras, (long long)crop.points.size(),
-                                                (long long)ds.points.num()}).c_str());
-    } else {
-        crop.cov = spirula::build_covisibility(ds, &tracks, opt, log);
+    spirula::ScenePartition part;
+    try {
+        if (roi) {
+            crop = spirula::crop_to_region(ds, &tracks, *roi, opt, log);
+            std::printf("%s\n", format(P::log_roi, {roi_choice.path, (long long)crop.frames.size(),
+                                                    (long long)ds.num_cameras, (long long)crop.points.size(),
+                                                    (long long)ds.points.num()}).c_str());
+        } else {
+            crop.cov = spirula::build_covisibility(ds, &tracks, opt, log);
+        }
+        const spirula::Covisibility& cov = crop.cov;
+        if (cov.camera_graph_built)
+            std::printf("%s\n", format(P::log_covisibility,
+                                       {spirula::covisibility_source_name(cov.source),
+                                        (long long)(cov.cameras.adj.size() / 2)}).c_str());
+        else
+            std::printf("%s\n", format(P::log_covisibility_without_graph,
+                                       {spirula::covisibility_source_name(cov.source)}).c_str());
+        part = roi ? spirula::uncrop_partition(spirula::partition_scene(crop.ds, cov, opt), ds, crop)
+                   : spirula::partition_scene(ds, cov, opt);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
     }
-    const spirula::Covisibility& cov = crop.cov;
-    if (cov.camera_graph_built)
-        std::printf("%s\n", format(P::log_covisibility,
-                                   {spirula::covisibility_source_name(cov.source),
-                                    (long long)(cov.cameras.adj.size() / 2)}).c_str());
-    else
-        std::printf("%s\n", format(P::log_covisibility_without_graph,
-                                   {spirula::covisibility_source_name(cov.source)}).c_str());
-    const spirula::ScenePartition part =
-        roi ? spirula::uncrop_partition(spirula::partition_scene(crop.ds, cov, opt), ds, crop)
-            : spirula::partition_scene(ds, cov, opt);
     char cut[32];
     std::snprintf(cut, sizeof cut, "%.1f", 100.0 * part.cut_fraction);
     std::printf("%s\n", format(P::log_summary, {part.num_parts, cut,

@@ -26,6 +26,7 @@
 #include <memory>
 #include <limits>
 #include <numeric>
+#include <cstdlib>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -738,12 +739,14 @@ const char* partition_method_name(PartitionMethod m) {
         case PartitionMethod::Graph: return "graph";
         case PartitionMethod::ViewGraph: return "viewgraph";
         case PartitionMethod::Voronoi: return "voronoi";
+        case PartitionMethod::Levels: return "levels";
     }
     return "viewgraph";
 }
 
 bool partition_method_from_name(const std::string& s, PartitionMethod& out) {
-    for (PartitionMethod m : {PartitionMethod::Graph, PartitionMethod::ViewGraph, PartitionMethod::Voronoi})
+    for (PartitionMethod m : {PartitionMethod::Graph, PartitionMethod::ViewGraph, PartitionMethod::Voronoi,
+                              PartitionMethod::Levels})
         if (s == partition_method_name(m)) { out = m; return true; }
     return false;
 }
@@ -958,12 +961,323 @@ int64_t ScenePartition::core_count(int part) const {
     return n;
 }
 
+namespace {
+
+bool parse_xyz_up(const std::string& s, float u[3]) {
+    const char* p = s.c_str();
+    auto next = [&](float& out, char sep) {
+        while (*p == ' ' || *p == '\t') p++;
+        char* end = nullptr;
+        out = std::strtof(p, &end);
+        if (end == p || !std::isfinite(out)) return false;
+        p = end;
+        while (*p == ' ' || *p == '\t') p++;
+        if (sep == 0) return true;
+        if (*p != sep) return false;
+        p++;
+        return true;
+    };
+    if (!next(u[0], ',') || !next(u[1], ',') || !next(u[2], 0)) return false;
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == 0;
+}
+
+bool normalize_up(float u[3]) {
+    const float len = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (!std::isfinite(len) || len < 1e-8f) return false;
+    u[0] /= len;
+    u[1] /= len;
+    u[2] /= len;
+    return std::isfinite(u[0]) && std::isfinite(u[1]) && std::isfinite(u[2]);
+}
+
+}  // namespace
+
+bool partition_up_spec_ok(const std::string& spec) {
+    if (spec == "auto" || spec == "z" || spec == "cameras") return true;
+    float u[3];
+    return parse_xyz_up(spec, u) && normalize_up(u);
+}
+
+namespace {
+
+struct FloorPeak {
+    float x = 0;
+    float dens = 0;
+};
+
+struct LevelAssign {
+    std::vector<int32_t> label;
+    std::vector<uint8_t> stair;
+    std::vector<float> peaks;
+    std::vector<float> cuts;
+    struct Forced {
+        int32_t camera;
+        int part;
+    };
+    std::vector<Forced> forced;
+};
+
+bool camera_up_from_rotation(const ParsedDataset& ds, float u[3]) {
+    u[0] = ds.normalized_rotation[6];
+    u[1] = ds.normalized_rotation[7];
+    u[2] = ds.normalized_rotation[8];
+    return normalize_up(u);
+}
+
+void choose_level_up(const ParsedDataset& ds, const PartitionOptions& opt, LevelReport& report,
+                     const PartitionLog& log) {
+    float u[3] = {0.f, 0.f, 1.f};
+    std::string source = "z";
+    auto fallback = [&]() {
+        u[0] = 0;
+        u[1] = 0;
+        u[2] = 1;
+        source = "fallback";
+        say(log, "levels: up estimate was not finite; using +Z");
+    };
+    const std::string& spec = opt.level_up.empty() ? std::string("auto") : opt.level_up;
+    if (spec == "z") {
+        source = "z";
+    } else if (spec == "cameras") {
+        source = "cameras";
+        if (!camera_up_from_rotation(ds, u)) fallback();
+    } else if (spec == "auto") {
+        if (ds.gauge_oriented) {
+            source = "gauge";
+        } else {
+            source = "cameras";
+            if (!camera_up_from_rotation(ds, u)) fallback();
+        }
+    } else if (parse_xyz_up(spec, u) && normalize_up(u)) {
+        source = "explicit";
+    } else {
+        throw std::runtime_error("partition: --up must be auto, z, cameras, or X,Y,Z");
+    }
+    report.up[0] = u[0];
+    report.up[1] = u[1];
+    report.up[2] = u[2];
+    report.up_source = source;
+    const float deg =
+        std::acos(std::clamp(u[2], -1.f, 1.f)) * (180.f / 3.14159265f);
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "levels: up (%.4f, %.4f, %.4f) from %s, %.1f deg from +Z",
+                  (double)u[0], (double)u[1], (double)u[2], source.c_str(), (double)deg);
+    say(log, buf);
+    if (!ds.gauge_metric)
+        say(log, "levels: dataset is not metric; --level-min-gap and --stair-overlap are in dataset units");
+}
+
+std::vector<FloorPeak> detect_floor_peaks(const std::vector<float>& finite, const PartitionOptions& opt,
+                                          int64_t n_cam) {
+    std::vector<FloorPeak> peaks;
+    if (finite.empty()) {
+        peaks.push_back({0.f, 1.f});
+        return peaks;
+    }
+    float lo = finite[0], hi = finite[0];
+    for (float h : finite) {
+        lo = std::min(lo, h);
+        hi = std::max(hi, h);
+    }
+    if (!(hi > lo)) {
+        peaks.push_back({lo, (float)finite.size()});
+        return peaks;
+    }
+    constexpr int kGrid = 512;
+    float sigma = 0.15f * opt.level_min_gap;
+    if (!(sigma > 1e-6f)) sigma = 1e-6f;
+    std::vector<float> x((size_t)kGrid), dens((size_t)kGrid, 0.f);
+    for (int i = 0; i < kGrid; i++) {
+        x[(size_t)i] = lo + (hi - lo) * (float)i / (float)(kGrid - 1);
+        const float xi = x[(size_t)i];
+        for (float h : finite) {
+            const float t = (xi - h) / sigma;
+            dens[(size_t)i] += std::exp(-0.5f * t * t);
+        }
+    }
+    auto consider = [&](int i) {
+        peaks.push_back({x[(size_t)i], dens[(size_t)i]});
+    };
+    if (dens[0] > dens[1]) consider(0);
+    for (int i = 1; i + 1 < kGrid; i++) {
+        if (dens[(size_t)i] >= dens[(size_t)i - 1] && dens[(size_t)i] >= dens[(size_t)i + 1] &&
+            (dens[(size_t)i] > dens[(size_t)i - 1] || dens[(size_t)i] > dens[(size_t)i + 1]))
+            consider(i);
+    }
+    if (dens[(size_t)kGrid - 1] > dens[(size_t)kGrid - 2]) consider(kGrid - 1);
+    if (peaks.empty()) {
+        int at = 0;
+        for (int i = 1; i < kGrid; i++)
+            if (dens[(size_t)i] > dens[(size_t)at]) at = i;
+        consider(at);
+    }
+    float max_d = 0;
+    for (const FloorPeak& p : peaks) max_d = std::max(max_d, p.dens);
+    const float need = opt.level_peak_prominence * max_d;
+    peaks.erase(std::remove_if(peaks.begin(), peaks.end(),
+                               [&](const FloorPeak& p) { return p.dens < need; }),
+                peaks.end());
+    if (peaks.empty()) consider(0);
+
+    auto merge_until = [&](size_t keep, float max_sep) {
+        while (peaks.size() > keep) {
+            int best = -1;
+            float best_d = 0;
+            for (int i = 0; i + 1 < (int)peaks.size(); i++) {
+                const float d = peaks[(size_t)i + 1].x - peaks[(size_t)i].x;
+                if (d >= max_sep) continue;
+                if (best < 0 || d < best_d) {
+                    best = i;
+                    best_d = d;
+                }
+            }
+            if (best < 0) break;
+            if (peaks[(size_t)best].dens >= peaks[(size_t)best + 1].dens)
+                peaks.erase(peaks.begin() + best + 1);
+            else
+                peaks.erase(peaks.begin() + best);
+        }
+    };
+    merge_until(1, opt.level_min_gap);
+
+    const int64_t min_size = std::max<int64_t>(2, n_cam / 50);
+    std::vector<FloorPeak> kept;
+    kept.reserve(peaks.size());
+    for (const FloorPeak& p : peaks) {
+        int64_t n = 0;
+        for (float h : finite)
+            if (std::fabs(h - p.x) <= 0.5f * opt.level_min_gap) n++;
+        if (n >= min_size) kept.push_back(p);
+    }
+    if (!kept.empty()) peaks.swap(kept);
+    return peaks;
+}
+
+LevelAssign assign_levels(const std::vector<float>& heights, const std::vector<float>& centers,
+                          const PartitionOptions& opt, int64_t n_cam, const PartitionLog& log) {
+    std::vector<float> finite;
+    finite.reserve((size_t)n_cam);
+    for (float h : heights)
+        if (std::isfinite(h)) finite.push_back(h);
+    std::vector<FloorPeak> peaks = detect_floor_peaks(finite, opt, n_cam);
+    if (opt.parts > 0 && (int)peaks.size() < opt.parts) {
+        throw std::runtime_error("partition: levels found " + std::to_string(peaks.size()) +
+                                 " floors, fewer than --parts " + std::to_string(opt.parts) +
+                                 "; lower --level-min-gap");
+    }
+    if (opt.parts > 0 && (int)peaks.size() > opt.parts) {
+        auto merge_to = [&](size_t keep) {
+            while (peaks.size() > keep) {
+                int best = 0;
+                float best_d = peaks[1].x - peaks[0].x;
+                for (int i = 1; i + 1 < (int)peaks.size(); i++) {
+                    const float d = peaks[(size_t)i + 1].x - peaks[(size_t)i].x;
+                    if (d < best_d) {
+                        best = i;
+                        best_d = d;
+                    }
+                }
+                if (peaks[(size_t)best].dens >= peaks[(size_t)best + 1].dens)
+                    peaks.erase(peaks.begin() + best + 1);
+                else
+                    peaks.erase(peaks.begin() + best);
+            }
+        };
+        merge_to((size_t)opt.parts);
+    }
+    std::sort(peaks.begin(), peaks.end(),
+              [](const FloorPeak& a, const FloorPeak& b) { return a.x < b.x; });
+
+    const int K = std::max(1, (int)peaks.size());
+    auto dens_at = [&](float h) {
+        if (finite.empty()) return 1.f;
+        float lo = finite[0], hi = finite[0];
+        for (float t : finite) {
+            lo = std::min(lo, t);
+            hi = std::max(hi, t);
+        }
+        float sigma = 0.15f * opt.level_min_gap;
+        if (!(sigma > 1e-6f)) sigma = 1e-6f;
+        float s = 0;
+        for (float t : finite) {
+            const float q = (h - t) / sigma;
+            s += std::exp(-0.5f * q * q);
+        }
+        return s;
+    };
+    std::vector<double> wsum((size_t)K, 0.0), hsum((size_t)K, 0.0);
+    for (float h : finite) {
+        int k = 0;
+        float best = std::fabs(h - peaks[0].x);
+        for (int i = 1; i < K; i++) {
+            const float d = std::fabs(h - peaks[(size_t)i].x);
+            if (d < best) {
+                best = d;
+                k = i;
+            }
+        }
+        float w = dens_at(h);
+        if (!(w > 0)) w = 1.f;
+        wsum[(size_t)k] += w;
+        hsum[(size_t)k] += w * (double)h;
+    }
+    std::vector<float> P((size_t)K);
+    for (int k = 0; k < K; k++)
+        P[(size_t)k] = wsum[(size_t)k] > 0 ? (float)(hsum[(size_t)k] / wsum[(size_t)k]) : peaks[(size_t)k].x;
+    std::sort(P.begin(), P.end());
+
+    LevelAssign out;
+    out.peaks = P;
+    out.label.assign((size_t)n_cam, -1);
+    out.stair.assign((size_t)n_cam, 0);
+    if (K == 1) {
+        say(log, "levels: one floor detected");
+        for (int64_t i = 0; i < n_cam; i++)
+            if (std::isfinite(heights[(size_t)i])) out.label[(size_t)i] = 0;
+        fill_unseen(out.label, centers);
+        for (int32_t& l : out.label)
+            if (l < 0) l = 0;
+        return out;
+    }
+    out.cuts.resize((size_t)(K - 1));
+    for (int k = 0; k + 1 < K; k++) out.cuts[(size_t)k] = 0.5f * (P[(size_t)k] + P[(size_t)k + 1]);
+    for (int64_t i = 0; i < n_cam; i++) {
+        const float h = heights[(size_t)i];
+        if (!std::isfinite(h)) continue;
+        int lab = K - 1;
+        for (int k = 0; k + 1 < K; k++)
+            if (h <= out.cuts[(size_t)k]) {
+                lab = k;
+                break;
+            }
+        out.label[(size_t)i] = lab;
+        for (int k = 0; k + 1 < K; k++) {
+            const float plat = std::min(0.6f, 0.25f * (P[(size_t)k + 1] - P[(size_t)k]));
+            const bool band = h >= out.cuts[(size_t)k] - opt.stair_overlap &&
+                              h <= out.cuts[(size_t)k] + opt.stair_overlap;
+            const bool mid = h >= P[(size_t)k] + plat && h <= P[(size_t)k + 1] - plat;
+            if (!(band || mid)) continue;
+            if (lab != k && lab != k + 1) continue;
+            out.stair[(size_t)i] = 1;
+            out.forced.push_back({(int32_t)i, lab == k ? k + 1 : k});
+        }
+    }
+    fill_unseen(out.label, centers);
+    for (int32_t& l : out.label)
+        if (l < 0) l = 0;
+    return out;
+}
+
+}  // namespace
+
 ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
                                const PartitionOptions& opt, const PartitionLog& log,
                                const std::atomic<bool>* cancel) {
     const int64_t n_cam = ds.num_cameras;
     if (n_cam == 0) throw std::runtime_error("partition: the dataset has no cameras");
-    if (!cov.camera_graph_built && opt.method != PartitionMethod::Voronoi)
+    if (!cov.camera_graph_built && opt.method != PartitionMethod::Voronoi &&
+        opt.method != PartitionMethod::Levels)
         throw std::runtime_error("partition: this method requires a camera graph");
     ScenePartition p;
     p.options = opt;
@@ -986,6 +1300,7 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
     const std::vector<float>& stand = cov.anchors.size() == p.frame_centers.size() ? cov.anchors : p.frame_centers;
     std::vector<int32_t> own;
     const bool graph_cut = opt.method == PartitionMethod::Graph && tracked && n_pts > 0;
+    std::vector<LevelAssign::Forced> forced_ring;
 
     if (opt.method == PartitionMethod::Voronoi) {
         partition_voronoi(p, &stand == &p.frame_centers ? nullptr : &stand, cancel);
@@ -1059,6 +1374,44 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
         fill_unseen(p.frame_label, stand);
         absorb_tiny_parts(p.frame_label, own, stand, min_final);
         p.num_parts = renumber_parts(p.frame_label, own);
+    } else if (opt.method == PartitionMethod::Levels) {
+        if (!partition_up_spec_ok(opt.level_up.empty() ? "auto" : opt.level_up))
+            throw std::runtime_error("partition: --up must be auto, z, cameras, or X,Y,Z");
+        if (!(opt.level_min_gap > 0) || !std::isfinite(opt.level_min_gap))
+            throw std::runtime_error("partition: --level-min-gap must be > 0");
+        if (opt.stair_overlap < 0 || !std::isfinite(opt.stair_overlap))
+            throw std::runtime_error("partition: --stair-overlap must be >= 0");
+        if (!(opt.level_peak_prominence > 0) || opt.level_peak_prominence > 1.f ||
+            !std::isfinite(opt.level_peak_prominence))
+            throw std::runtime_error("partition: --level-peak-prominence must be in (0, 1]");
+        choose_level_up(ds, opt, p.levels, log);
+        std::vector<float> heights((size_t)n_cam);
+        for (int64_t i = 0; i < n_cam; i++) {
+            const float* c = &p.frame_centers[(size_t)i * 3];
+            heights[(size_t)i] =
+                p.levels.up[0] * c[0] + p.levels.up[1] * c[1] + p.levels.up[2] * c[2];
+        }
+        LevelAssign asg = assign_levels(heights, p.frame_centers, opt, n_cam, log);
+        p.frame_label = std::move(asg.label);
+        p.levels.peaks = std::move(asg.peaks);
+        p.levels.cuts = std::move(asg.cuts);
+        p.levels.stair = std::move(asg.stair);
+        p.num_parts = std::max(1, (int)p.levels.peaks.size());
+        int mx = 0;
+        for (int32_t l : p.frame_label) mx = std::max(mx, l + 1);
+        p.num_parts = std::max(p.num_parts, mx);
+        forced_ring = std::move(asg.forced);
+        if (opt.parts == 0) {
+            for (int k = 0; k < p.num_parts; k++) {
+                const int64_t n = p.core_count(k);
+                if (n > opt.max_images) {
+                    char buf[128];
+                    std::snprintf(buf, sizeof buf, "levels: floor %d has %lld cameras, above --max-images", k,
+                                  (long long)n);
+                    say(log, buf);
+                }
+            }
+        }
     } else {
         // ---- the cut ----
         graph::LabelCutOptions co;
@@ -1237,6 +1590,18 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
                     p.ring[(size_t)k].push_back((int32_t)c);
         }
     }
+    if (opt.method == PartitionMethod::Levels) {
+        for (const LevelAssign::Forced& fr : forced_ring) {
+            if (fr.part < 0 || fr.part >= p.num_parts) continue;
+            if (fr.camera < 0 || (size_t)fr.camera >= p.frame_label.size()) continue;
+            if (p.frame_label[(size_t)fr.camera] == fr.part) continue;
+            p.ring[(size_t)fr.part].push_back(fr.camera);
+        }
+        for (std::vector<int32_t>& r : p.ring) {
+            std::sort(r.begin(), r.end());
+            r.erase(std::unique(r.begin(), r.end()), r.end());
+        }
+    }
 
     // ---- what each part seeds from ----
     p.part_points.assign((size_t)p.num_parts, {});
@@ -1292,6 +1657,29 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
                           (long long)p.part_points[(size_t)k].size(), 100.0 * p.view_share[(size_t)k],
                           p.core_pieces[(size_t)k] > 1 ? " (not one piece)" : "");
             log(buf);
+        }
+        if (opt.method == PartitionMethod::Levels) {
+            std::string floors = "levels: floors at";
+            for (size_t k = 0; k < p.levels.peaks.size(); k++) {
+                char one[32];
+                std::snprintf(one, sizeof one, "%s %.2f", k ? "," : "", (double)p.levels.peaks[k]);
+                floors += one;
+            }
+            if (!p.levels.cuts.empty()) {
+                floors += " (cuts at";
+                for (size_t k = 0; k < p.levels.cuts.size(); k++) {
+                    char one[32];
+                    std::snprintf(one, sizeof one, "%s %.2f", k ? "," : "", (double)p.levels.cuts[k]);
+                    floors += one;
+                }
+                floors += ")";
+            }
+            log(floors);
+            int stairs = 0;
+            for (uint8_t s : p.levels.stair) stairs += s != 0;
+            char buf2[96];
+            std::snprintf(buf2, sizeof buf2, "levels: %d stair cameras in adjacent rings", stairs);
+            log(buf2);
         }
     }
     return p;
@@ -1862,6 +2250,9 @@ RegionCrop crop_to_region(const ParsedDataset& ds, const SparseStats* tracks, co
     ParsedDataset in;
     keep_frames(ds, std::vector<uint8_t>((size_t)n_cam, 1), in);
     in.center = ds.center;
+    in.normalized_rotation = ds.normalized_rotation;
+    in.gauge_oriented = ds.gauge_oriented;
+    in.gauge_metric = ds.gauge_metric;
     in.points.xyz.reserve(crop.points.size() * 3);
     for (int64_t i : crop.points) {
         in.points.xyz.insert(in.points.xyz.end(), &ds.points.xyz[(size_t)i * 3], &ds.points.xyz[(size_t)i * 3] + 3);
@@ -1909,6 +2300,9 @@ RegionCrop crop_to_region(const ParsedDataset& ds, const SparseStats* tracks, co
 
     keep_frames(in, keep, crop.ds);
     crop.ds.center = ds.center;
+    crop.ds.normalized_rotation = ds.normalized_rotation;
+    crop.ds.gauge_oriented = ds.gauge_oriented;
+    crop.ds.gauge_metric = ds.gauge_metric;
     crop.ds.points = std::move(in.points);
     if (cov.has_tracks()) {
         std::vector<int32_t> to((size_t)n_cam, -1);
@@ -2046,6 +2440,12 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
     w.field("projection_depth_slack", p.options.projection_depth_slack);
     w.field("proximity_neighbours", p.options.proximity_neighbours);
     if (!p.options.roi_region.empty()) w.field("roi_region", p.options.roi_region);
+    if (p.options.method == PartitionMethod::Levels) {
+        w.field("level_min_gap", p.options.level_min_gap);
+        w.field("stair_overlap", p.options.stair_overlap);
+        w.field("level_peak_prominence", p.options.level_peak_prominence);
+        w.field("level_up", p.options.level_up);
+    }
     w.end();
     w.field("num_parts", p.num_parts);
     w.field("num_frames", (long long)p.frame_names.size());
@@ -2101,6 +2501,11 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
         p.options.proximity_neighbours =
             (int)o->get_double("proximity_neighbours", p.options.proximity_neighbours);
         if (const JsonValue* r = o->find("roi_region")) p.options.roi_region = r->as_string();
+        p.options.level_min_gap = (float)o->get_double("level_min_gap", p.options.level_min_gap);
+        p.options.stair_overlap = (float)o->get_double("stair_overlap", p.options.stair_overlap);
+        p.options.level_peak_prominence =
+            (float)o->get_double("level_peak_prominence", p.options.level_peak_prominence);
+        if (const JsonValue* u = o->find("level_up")) p.options.level_up = u->as_string();
     }
     p.num_parts = (int)root.find("num_parts")->as_int(0);
     p.cut_fraction = root.get_double("cut_fraction", 0.0);
@@ -2201,6 +2606,9 @@ void keep_frames(const ParsedDataset& src, const std::vector<uint8_t>& keep, Par
     dst.train_indices = remap(src.train_indices);
     dst.val_indices = remap(src.val_indices);
     dst.num_cameras = w;
+    dst.normalized_rotation = src.normalized_rotation;
+    dst.gauge_oriented = src.gauge_oriented;
+    dst.gauge_metric = src.gauge_metric;
 }
 
 bool apply_partition(ParsedDataset& ds, const ScenePartition& p, int part,

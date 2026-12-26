@@ -14,7 +14,14 @@ hooks are `--partition` / `--partition-part` and `--roi-region`
 
 The default is `--method viewgraph`. `--method graph` cuts the joint
 camera/point visibility graph; `--method voronoi` makes convex cells around
-camera clusters. The same choice is available in the Partition panel.
+camera clusters; `--method levels` splits a multi-storey capture by camera
+height, with stair cameras in both adjacent rings. The same choice is available
+in the Partition panel. `--parts` with `levels` is a floor count (part 0 is
+the lowest); `0` detects floors. `--level-min-gap` (default 2) merges landings
+closer than a storey, and `--stair-overlap` (default 0.75) is the height band
+around each mid-stair cut. `--up auto|z|cameras|X,Y,Z` picks the up axis:
+`auto` uses +Z when `gauge.txt` marked the model oriented, else row 2 of
+`normalized_rotation`.
 
 Voronoi uses deterministic farthest-point initialization followed by Lloyd
 iterations over camera positions. Fitting excludes at most 2% of isolated
@@ -397,9 +404,11 @@ matches the full model.
 `partition.json` beside `partition.bin`, both written by `write_partition`:
 
 - JSON: `format`, `version`, `dataset` (absolute), `source`, `options`
-  (with `roi_region`, the region split), `num_parts`, `frame_names` (image
+  (with `roi_region`, the region split; for `method: levels` also
+  `level_min_gap`, `stair_overlap`, `level_peak_prominence`, `level_up`),
+  `num_parts`, `frame_names` (image
   leaves) and `frame_parts` (core label per frame, -1 for a frame outside the
-  region), `parts[k].ring` (frame indices), `cut_fraction`, `binary`.
+  region; for levels, part 0 is the lowest floor), `parts[k].ring` (frame indices), `cut_fraction`, `binary`.
 - BIN: `SSPT` v2, then the `LabelField` (`SSLF` v1 for directional fields, v2 for Euclidean fields: seeds [n,4] and BVH
   nodes [m,8] as floats), the camera centres [N,3], then u8 owner per seed
   point in file order, then per part a u32 count and u32 point indices.
@@ -464,7 +473,8 @@ only.
 - Ground-plane tiles (VastGaussian, CityGS), or recursive plane cuts of the
   point cloud across its principal axes (the default before the visibility
   cut): a plane through a hall or a floor splits rooms, and on Dataset C every
-  part mixed storeys.
+  part mixed storeys. `--method levels` instead cuts *between* floors by camera
+  height and overlaps on the stairs, so each storey is one part.
 - k-means on points, instead of the optional camera-centroid Voronoi cells:
   dense nearby geometry would dominate the clustering.
 - Soft ownership: keep splats a band past the seam from both sides with
